@@ -22,6 +22,9 @@ ranges and variable layer height profiles, and the wipe tower position.
 
 from __future__ import annotations
 
+import io
+import os
+import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -481,8 +484,9 @@ def write_prusa_3mf(
     else:
         n_codes = n_ranges = 0
 
-    # Assemble the package.
-    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
+    # Assemble the package in memory; the output is replaced only once it is complete.
+    package = io.BytesIO()
+    with zipfile.ZipFile(package, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("[Content_Types].xml", CONTENT_TYPES_XML)
         thumb = _pick_thumbnail(project)
         z.writestr("_rels/.rels", _rels_xml(with_thumbnail=thumb is not None))
@@ -506,6 +510,7 @@ def write_prusa_3mf(
             z.writestr(LAYER_HEIGHTS_FILE, layer_heights_txt)
         if thumb:
             z.writestr("Metadata/thumbnail.png", thumb)
+    _replace_file(out_path, package.getvalue())
 
     stats = WriteStats(
         objects_written=len(merged),
@@ -852,3 +857,18 @@ def _pick_thumbnail(project: BambuProject) -> Optional[bytes]:
         if "thumbnail" in name.lower():
             return data
     return None
+
+
+def _replace_file(path: str, data: bytes) -> None:
+    """Write ``path`` so that it is never left half written: a conversion that fails or
+    is cut off keeps the previous file. The temporary file is this call's own, so two
+    conversions to the same output cannot write into each other's."""
+    fd, part = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".part",
+                                dir=os.path.dirname(os.path.abspath(path)))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(part, path)
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
