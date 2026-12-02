@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Objects kept their position on Bambu's 256 mm bed, so on a smaller Prusa bed a plate
+  could hang off it and PrusaSlicer reported all objects outside the print volume. Each
+  plate now moves as a whole onto the bed, with its wipe tower; a plate larger than the
+  bed is centred with a note.
+
 ## v1.2.1 — 2026-11-11
 
 ### Fixed

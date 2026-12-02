@@ -25,8 +25,9 @@ def _cube(size=10.0):
     return f"<mesh><vertices>{verts}</vertices><triangles>{faces}</triangles></mesh>"
 
 
-def make_project(path, plates_of_objects):
-    """plates_of_objects: list of (object_id, plate_no, extruder, local_x, local_y)."""
+def make_project(path, plates_of_objects, **overrides):
+    """plates_of_objects: list of (object_id, plate_no, extruder, local_x, local_y);
+    ``overrides`` replace project_settings.config keys."""
     n_plates = max(p for _, p, _, _, _ in plates_of_objects)
     objects = "".join(
         f'<object id="{oid}" type="model">{_cube()}</object>' for oid, _, _, _, _ in plates_of_objects
@@ -69,6 +70,7 @@ def make_project(path, plates_of_objects):
         "wipe_tower_x": ["200", "200"],
         "wipe_tower_y": ["200", "200"],
     }
+    project.update(overrides)
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("[Content_Types].xml", '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>')
         z.writestr("_rels/.rels", '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>')
@@ -185,3 +187,188 @@ def test_single_plate_project_keeps_its_name_and_positions(tmp_path):
     r = convert_file(src, str(out), printer="bambu")
     assert r.outputs == [str(out)]
     assert _items(out) == [("1", pytest.approx(30.0), pytest.approx(40.0))]
+
+
+def _printer_ini(tmp_path, width, depth):
+    p = tmp_path / f"bed{width:g}x{depth:g}.ini"
+    p.write_text(
+        f"printer_settings_id = Test {width:g}x{depth:g}\nbed_shape = 0x0,{width:g}x0,{width:g}x{depth:g},0x{depth:g}\n"
+        "max_print_height = 220\nnozzle_diameter = 0.4\nretract_length = 0.8\ngcode_flavor = marlin2\n",
+        encoding="utf-8",
+    )
+    return str(p)
+
+
+def test_plate_off_a_smaller_bed_is_moved_onto_it(tmp_path):
+    """Bambu beds are 256 mm; an object near the back of one lies outside a 250 x 210
+    Prusa bed unless the plate is moved, keeping the objects' layout."""
+    src = make_project(tmp_path / "p.3mf", [(1, 1, 1, 30.0, 225.0), (2, 1, 1, 100.0, 215.0)])
+    out = tmp_path / "out.3mf"
+    r = convert_file(src, str(out), printer=_printer_ini(tmp_path, 250, 210))
+    assert sorted(_items(out)) == [
+        ("1", pytest.approx(30.0), pytest.approx(200.0)),  # 10 mm cubes: back edge at 210
+        ("2", pytest.approx(100.0), pytest.approx(190.0)),
+    ]
+    assert any("moved by +0.0, -25.0 mm" in w for w in r.stats.warnings), r.stats.warnings
+
+
+def test_plate_that_fits_is_left_where_it_was(tmp_path):
+    src = make_project(tmp_path / "p.3mf", [(1, 1, 1, 30.0, 40.0)])
+    out = tmp_path / "out.3mf"
+    r = convert_file(src, str(out), printer=_printer_ini(tmp_path, 250, 210))
+    assert _items(out) == [("1", pytest.approx(30.0), pytest.approx(40.0))]
+    assert not any("plate" in w and "bed" in w for w in r.stats.warnings)
+
+
+def test_plate_larger_than_the_bed_is_centred_and_reported(tmp_path):
+    src = make_project(tmp_path / "p.3mf", [(1, 1, 1, 100.0, 100.0), (2, 1, 1, 200.0, 100.0)])
+    out = tmp_path / "out.3mf"
+    r = convert_file(src, str(out), printer=_printer_ini(tmp_path, 100, 210))
+    xs = sorted(x for _, x, _ in _items(out))
+    # 110 mm of objects on a 100 mm wide bed: centred, 5 mm over each side
+    assert xs == [pytest.approx(-5.0), pytest.approx(95.0)]
+    assert any("larger than" in w for w in r.stats.warnings)
+
+
+def _wipe_tower(path):
+    with zipfile.ZipFile(path) as z:
+        info = z.read("Metadata/Prusa_Slicer_wipe_tower_information.xml").decode()
+        config = z.read("Metadata/Slic3r_PE.config").decode()
+    xml = tuple(float(re.search(f'{k}="([^"]+)"', info).group(1)) for k in ("position_x", "position_y"))
+    cfg = tuple(float(re.search(rf"^; wipe_tower_{k} = (\S+)$", config, re.M).group(1)) for k in ("x", "y"))
+    assert xml == cfg  # PrusaSlicer reads the XML; the config copy must agree with it
+    return xml
+
+
+def _tower_project(tmp_path, objects, tower):
+    return make_project(
+        tmp_path / "p.3mf",
+        objects,
+        enable_prime_tower="1",
+        prime_tower_width="35",
+        wipe_tower_x=[f"{tower[0]:g}"],
+        wipe_tower_y=[f"{tower[1]:g}"],
+    )
+
+
+def test_wipe_tower_moves_with_its_plate(tmp_path):
+    src = _tower_project(tmp_path, [(1, 1, 1, 30.0, 225.0), (2, 1, 2, 100.0, 215.0)], (150.0, 150.0))
+    out = tmp_path / "out.3mf"
+    r = convert_file(src, str(out), printer=_printer_ini(tmp_path, 250, 210))
+    assert any("moved by +0.0, -25.0 mm" in w for w in r.stats.warnings), r.stats.warnings
+    assert _wipe_tower(out) == (pytest.approx(150.0), pytest.approx(125.0))
+    assert not any("wipe tower" in w and "overlap" in w for w in r.stats.warnings)
+
+
+def test_wipe_tower_pushed_onto_the_objects_is_reported(tmp_path):
+    # the tower fits behind the object on Bambu's 256 mm bed, not on a 210 mm deep one
+    src = _tower_project(tmp_path, [(1, 1, 1, 150.0, 170.0), (2, 1, 2, 30.0, 30.0)], (150.0, 200.0))
+    out = tmp_path / "out.3mf"
+    r = convert_file(src, str(out), printer=_printer_ini(tmp_path, 250, 210))
+    x, y = _wipe_tower(out)
+    assert y < 180  # kept on the bed, now over the object at y 170-180
+    assert any("wipe tower" in w and "overlap" in w for w in r.stats.warnings), r.stats.warnings
+
+
+def test_each_bed_gets_its_own_wipe_tower(tmp_path):
+    # plate 1 is empty; plates 2 and 3 become beds 1 and 2, each with Bambu's tower for that plate
+    src = make_project(
+        tmp_path / "p.3mf",
+        [(1, 2, 1, 30.0, 225.0), (2, 2, 2, 100.0, 30.0), (3, 3, 1, 30.0, 30.0), (4, 3, 2, 60.0, 30.0)],
+        enable_prime_tower="1",
+        prime_tower_width="35",
+        wipe_tower_x=["10", "150", "120"],
+        wipe_tower_y=["10", "150", "100"],
+    )
+    out = tmp_path / "out.3mf"
+    convert_file(src, str(out), printer=_printer_ini(tmp_path, 250, 210), plate_layout=PLATES_BEDS)
+    with zipfile.ZipFile(out) as z:
+        info = z.read("Metadata/Prusa_Slicer_wipe_tower_information.xml").decode()
+    towers = [
+        (int(m.group(1)), float(m.group(2)), float(m.group(3)))
+        for m in re.finditer(r'bed_idx="(\d+)" position_x="([^"]+)" position_y="([^"]+)"', info)
+    ]
+    # bed 0 (plate 2) moved 25 mm forward with its objects; bed 1 (plate 3) did not move
+    assert towers == [(0, 150.0, 125.0), (1, 120.0, 100.0)]
+    assert _wipe_tower(out) == (150.0, 125.0)
+
+
+def test_modifiers_do_not_move_a_plate(tmp_path):
+    """Only printed parts must lie on the bed: a modifier reaching past the bed edge
+    does not move the plate (it would push the part itself off the bed)."""
+    from lxml import etree
+
+    from panda2prusa.writer import _MergedObject, _Volume, _xy_bounds
+
+    core = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+    obj = etree.fromstring(f'<object xmlns="{core}">{_cube()}</object>')  # the part: 10 mm
+    vertices, triangles = obj[0]
+    modifier = etree.fromstring(f'<object xmlns="{core}">{_cube(250.0)}</object>')[0]
+    vertices.extend(modifier[0])
+    for t in modifier[1]:
+        for k in ("v1", "v2", "v3"):
+            t.set(k, str(int(t.get(k)) + 8))
+        triangles.append(t)
+    mo = _MergedObject(obj, [_Volume(0, 11, "1"), _Volume(12, 23, "1", volume_type="ParameterModifier")])
+    assert _xy_bounds(mo, "1 0 0 0 1 0 0 0 1 10 10 0") == (10.0, 10.0, 20.0, 20.0)
+
+
+def test_round_bed_is_reported(tmp_path):
+    src = make_project(tmp_path / "p.3mf", [(1, 1, 1, 30.0, 40.0)])
+    ini = tmp_path / "round.ini"
+    points = ",".join(f"{x:g}x{y:g}" for x, y in ((50, 0), (100, 50), (50, 100), (0, 50)))
+    ini.write_text(
+        f"printer_settings_id = Round\nbed_shape = {points}\nmax_print_height = 200\n"
+        "nozzle_diameter = 0.4\nretract_length = 0.8\ngcode_flavor = marlin2\n",
+        encoding="utf-8",
+    )
+    r = convert_file(src, str(tmp_path / "out.3mf"), printer=str(ini))
+    assert any("not rectangular" in w for w in r.stats.warnings), r.stats.warnings
+
+
+def _install(tmp_path, print_settings):
+    """A PrusaSlicer configuration whose selected print preset is the user's own."""
+    d = tmp_path / "PrusaSlicer"
+    for kind in ("printer", "print", "filament"):
+        (d / kind).mkdir(parents=True)
+    (d / "PrusaSlicer.ini").write_text(
+        "version = 2.9.7\n[presets]\nprinter = Two Tools\nprint = Mine\nfilament = PLA\nfilament_1 = PLA\n",
+        encoding="utf-8",
+    )
+    (d / "printer" / "Two Tools.ini").write_text(
+        "bed_shape = 0x0,250x0,250x210,0x210\nmax_print_height = 220\nnozzle_diameter = 0.4,0.4\n"
+        "retract_length = 0.8,0.8\ngcode_flavor = marlin2\n",
+        encoding="utf-8",
+    )
+    (d / "print" / "Mine.ini").write_text(print_settings, encoding="utf-8")
+    (d / "filament" / "PLA.ini").write_text("filament_type = PLA\n", encoding="utf-8")
+    return str(d)
+
+
+@pytest.mark.parametrize("bambu_tower, warned", [("0", True), ("1", False)])
+def test_tower_the_user_switched_on_is_checked_against_the_objects(tmp_path, bambu_tower, warned):
+    """With Bambu's prime tower off, its stored position was never placed around the
+    objects; a tower the user's PrusaSlicer preset switches on may land on them."""
+    src = make_project(
+        tmp_path / "p.3mf",
+        [(1, 1, 1, 150.0, 150.0), (2, 1, 2, 30.0, 30.0)],
+        enable_prime_tower=bambu_tower,
+        wipe_tower_x=["140"],
+        wipe_tower_y=["140"],
+    )
+    config_dir = _install(tmp_path, "layer_height = 0.2\nwipe_tower = 1\nwipe_tower_width = 35\n")
+    out = tmp_path / "out.3mf"
+    r = convert_file(src, str(out), prusa_config_dir=config_dir)
+    assert _wipe_tower(out) == (140.0, 140.0)
+    assert any("wipe tower" in w and "overlap plate 1" in w for w in r.stats.warnings) == warned, r.stats.warnings
+
+
+def test_tower_switched_off_is_still_placed_for_a_later_switch_on(tmp_path):
+    """The wipe tower is often switched on in PrusaSlicer after opening the file: its
+    position must be ready (moved with the plate) even when the preset has it off."""
+    src = _tower_project(tmp_path, [(1, 1, 1, 30.0, 225.0), (2, 1, 2, 100.0, 215.0)], (150.0, 150.0))
+    config_dir = _install(tmp_path, "layer_height = 0.2\nwipe_tower = 0\nwipe_tower_width = 35\n")
+    out = tmp_path / "out.3mf"
+    r = convert_file(src, str(out), prusa_config_dir=config_dir)
+    assert _wipe_tower(out) == (pytest.approx(150.0), pytest.approx(125.0))
+    assert not any("wipe tower" in w for w in r.stats.warnings), r.stats.warnings
