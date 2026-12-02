@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import zipfile
-from typing import Iterable, Optional
+from dataclasses import dataclass
+from typing import Iterable, List, Mapping, Optional, Tuple
 
 from . import prusa_schema as S
 
@@ -297,6 +299,131 @@ def parse_ini_sections(text: str) -> dict:
     return sections
 
 
+# -- where PrusaSlicer keeps its configuration --------------------------------------
+#
+# PrusaSlicer 2.x stores its data directory at <base>/PrusaSlicer (-beta / -alpha for
+# pre-releases), where <base> is %APPDATA% on Windows, ~/Library/Application Support on
+# macOS and $XDG_CONFIG_HOME (default ~/.config) on Linux. The Flathub package
+# (com.prusa3d.PrusaSlicer) runs with XDG_CONFIG_HOME set to its per-app directory, so
+# its configuration lives under ~/.var/app/com.prusa3d.PrusaSlicer/config instead.
+
+INI_NAME = "PrusaSlicer.ini"
+DATADIR_NAMES = ("PrusaSlicer", "PrusaSlicer-beta", "PrusaSlicer-alpha")
+FLATPAK_APP_ID = "com.prusa3d.PrusaSlicer"
+
+# Outcomes of locate_config_dir. The first match wins, in this order:
+FOUND_ARGUMENT = "argument"  # --prusa-config-dir / config_dir= names a configuration
+FOUND_ENV = "env"  # PRUSA_SLICER_CONFIG_DIR names a configuration
+MISSING_ARGUMENT = "missing-argument"  # it was given but holds no PrusaSlicer.ini
+MISSING_ENV = "missing-env"  # PRUSA_SLICER_CONFIG_DIR was set but holds none
+FOUND_DETECTED = "detected"  # most recently used of the auto-detected installations
+NOT_FOUND = "not-found"  # nothing given, nothing detected
+
+
+@dataclass(frozen=True)
+class ConfigDirCandidate:
+    path: str
+    origin: str  # where it comes from, for messages: "Flatpak", "~/.config", ...
+
+
+@dataclass(frozen=True)
+class ConfigDirDiscovery:
+    outcome: str
+    config_dir: Optional[str] = None
+    origin: str = ""
+    searched: Tuple[str, ...] = ()  # what was looked at when nothing was found
+    others: Tuple[str, ...] = ()  # further installations that were found but not chosen
+    home: str = ""
+
+    @property
+    def missing_explicit(self) -> bool:
+        return self.outcome in (MISSING_ARGUMENT, MISSING_ENV)
+
+    def _show(self, path: str) -> str:
+        if self.home and (path == self.home or path.startswith(self.home.rstrip(os.sep) + os.sep)):
+            return "~" + path[len(self.home.rstrip(os.sep)):]
+        return path
+
+    def describe(self) -> str:
+        """One line for the user: what was used, or why nothing was."""
+        if self.config_dir:
+            return f"PrusaSlicer configuration: {self._show(self.config_dir)} ({self.origin})"
+        if self.outcome == MISSING_ARGUMENT:
+            return f"No {INI_NAME} in the PrusaSlicer configuration directory given: {self._show(self.searched[0])}"
+        if self.outcome == MISSING_ENV:
+            return f"No {INI_NAME} in PRUSA_SLICER_CONFIG_DIR={self._show(self.searched[0])}"
+        return "No PrusaSlicer configuration found. Looked in: " + ", ".join(self._show(p) for p in self.searched)
+
+    def note(self) -> Optional[str]:
+        """A warning worth showing next to a successful result, if any."""
+        if self.outcome == FOUND_DETECTED and self.others:
+            return (
+                "several PrusaSlicer configurations found, using the most recently used one ("
+                + self._show(self.config_dir or "") + "); also found " + ", ".join(self._show(p) for p in self.others)
+                + ". Pass --prusa-config-dir or set PRUSA_SLICER_CONFIG_DIR to choose."
+            )
+        return None
+
+
+def config_dir_candidates(env: Mapping[str, str], home: str) -> List[ConfigDirCandidate]:
+    """Every place a PrusaSlicer configuration may be auto-detected, given the
+    environment and home directory. Pure: nothing is read from disk."""
+    bases = []
+    if env.get("APPDATA"):
+        bases.append((env["APPDATA"], "%APPDATA%"))
+    bases.append((os.path.join(home, "Library", "Application Support"), "~/Library/Application Support"))
+    xdg = env.get("XDG_CONFIG_HOME")
+    if xdg and os.path.isabs(xdg):
+        bases.append((xdg, "$XDG_CONFIG_HOME"))
+    bases.append((os.path.join(home, ".config"), "~/.config"))
+    bases.append((os.path.join(home, ".var", "app", FLATPAK_APP_ID, "config"), "Flatpak"))
+    out: List[ConfigDirCandidate] = []
+    seen = set()
+    for base, origin in bases:
+        for name in DATADIR_NAMES:
+            path = os.path.join(base, name)
+            if os.path.normpath(path) not in seen:
+                seen.add(os.path.normpath(path))
+                out.append(ConfigDirCandidate(path, origin if name == "PrusaSlicer" else f"{origin}, {name}"))
+    return out
+
+
+def locate_config_dir(
+    explicit: Optional[str],
+    env_dir: Optional[str],
+    candidates: Iterable[ConfigDirCandidate],
+    ini_mtimes: Mapping[str, float],
+    home: str = "",
+) -> ConfigDirDiscovery:
+    """Choose the PrusaSlicer configuration directory to read.
+
+    ``ini_mtimes`` maps each directory that contains a PrusaSlicer.ini to that file's
+    modification time; directories without one are absent. Pure: the caller probes.
+
+    A directory the user names (argument, then PRUSA_SLICER_CONFIG_DIR) is final: if it
+    holds no configuration the outcome says so instead of silently reading some other
+    installation. Otherwise the auto-detected installation whose PrusaSlicer.ini was
+    written last wins (PrusaSlicer rewrites it when presets are selected), so a stale
+    native install does not shadow the Flatpak actually in use, or vice versa; ties keep
+    candidate order.
+    """
+    for given, found, missing, origin in (
+        (explicit, FOUND_ARGUMENT, MISSING_ARGUMENT, "as given"),
+        (env_dir, FOUND_ENV, MISSING_ENV, "PRUSA_SLICER_CONFIG_DIR"),
+    ):
+        if given:
+            if given in ini_mtimes:
+                return ConfigDirDiscovery(found, given, origin, home=home)
+            return ConfigDirDiscovery(missing, searched=(given,), home=home)
+    candidates = list(candidates)
+    present = [c for c in candidates if c.path in ini_mtimes]
+    if not present:
+        return ConfigDirDiscovery(NOT_FOUND, searched=tuple(c.path for c in candidates), home=home)
+    best = max(present, key=lambda c: ini_mtimes[c.path])  # the first one on a tie
+    others = tuple(c.path for c in present if c is not best)
+    return ConfigDirDiscovery(FOUND_DETECTED, best.path, best.origin, others=others, home=home)
+
+
 PRESET_KINDS = ("print", "filament", "printer")
 _META_KEYS = {"renamed_from", "alias", "inherits"}
 
@@ -314,29 +441,44 @@ class PrusaInstall:
         self._bundles: Optional[list] = None
         self._resolved: dict = {}
 
-    # -- discovery ------------------------------------------------------------------
+    # -- discovery (the shell around locate_config_dir) --------------------------------
     @staticmethod
     def candidate_dirs() -> list:
-        env = os.environ.get("PRUSA_SLICER_CONFIG_DIR")
-        out = [env] if env else []
-        appdata = os.environ.get("APPDATA")
+        """Auto-detection candidates for this user, most conventional first."""
+        return [c.path for c in config_dir_candidates(os.environ, os.path.expanduser("~"))]
+
+    @staticmethod
+    def locate(config_dir: Optional[str] = None) -> "ConfigDirDiscovery":
+        """Decide which configuration directory to read; see ``locate_config_dir``."""
         home = os.path.expanduser("~")
-        bases = []
-        if appdata:
-            bases.append(appdata)
-        bases.append(os.path.join(home, "Library", "Application Support"))
-        bases.append(os.path.join(home, ".config"))
-        for base in bases:
-            for name in ("PrusaSlicer", "PrusaSlicer-beta", "PrusaSlicer-alpha"):
-                out.append(os.path.join(base, name))
-        return out
+        explicit = os.path.expanduser(config_dir) if config_dir else None
+        env_dir = os.environ.get("PRUSA_SLICER_CONFIG_DIR") or None
+        env_dir = os.path.expanduser(env_dir) if env_dir else None
+        candidates = config_dir_candidates(os.environ, home)
+        # A directory the user names is final, so only it is probed: an unreachable
+        # auto-detection candidate (say, a network %APPDATA%) cannot stall the override.
+        override = explicit or env_dir
+        probe = [override] if override else [c.path for c in candidates]
+        ini_mtimes = {}
+        seen_files = set()
+        for d in probe:
+            try:
+                st = os.stat(os.path.join(d, INI_NAME))
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_ino:  # 0 where the filesystem reports no file identity
+                if (st.st_dev, st.st_ino) in seen_files:
+                    continue  # the same file reached through a symlinked base directory
+                seen_files.add((st.st_dev, st.st_ino))
+            ini_mtimes[d] = st.st_mtime
+        return locate_config_dir(explicit, env_dir, candidates, ini_mtimes, home)
 
     @classmethod
     def find(cls, config_dir: Optional[str] = None) -> Optional["PrusaInstall"]:
-        for d in [config_dir] if config_dir else cls.candidate_dirs():
-            if d and os.path.isfile(os.path.join(d, "PrusaSlicer.ini")):
-                return cls(d)
-        return None
+        found = cls.locate(config_dir)
+        return cls(found.config_dir) if found.config_dir else None
 
     @property
     def version(self) -> str:

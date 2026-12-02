@@ -14,6 +14,7 @@ from .convert import (
     describe,
     filament_label,
     installed_printers,
+    locate_prusaslicer,
     suggest_extruder_map,
     used_filaments,
 )
@@ -67,14 +68,21 @@ def _cmd_info(args) -> int:
 
 
 def _cmd_list_printers(args) -> int:
-    names = installed_printers(args.prusa_config_dir)
-    if not names:
-        print("No PrusaSlicer installation found (or no printers installed in it).", file=sys.stderr)
+    found = locate_prusaslicer(args.prusa_config_dir)
+    if not found.config_dir:
+        print(found.describe(), file=sys.stderr)
         return 1
-    cur = current_printer(args.prusa_config_dir)
+    names = installed_printers(found.config_dir)
+    if not names:
+        print(f"{found.describe()}\nNo printers are installed in it.", file=sys.stderr)
+        return 1
+    cur = current_printer(found.config_dir)
     for n in names:
         print(("* " if n == cur else "  ") + n)
     print("\n* = currently selected in PrusaSlicer (used by --printer auto)")
+    print(found.describe())
+    if found.note():
+        print(f"note: {found.note()}", file=sys.stderr)
     return 0
 
 
@@ -167,6 +175,8 @@ def _cmd_convert(args) -> int:
         print(f"Extruders remapped:   {remapped}")
     if s.settings_written:
         print(f"Settings:             {result.target_description}")
+        if result.prusa_config:
+            print(f"   {result.prusa_config}")
         print(f"   printer profile:   {s.printer_name}  ({s.extruders} extruder(s))")
         print(f"   print profile:     {s.print_name}")
         for i, name in enumerate(s.filament_names, start=1):
@@ -255,7 +265,10 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument(
         "--prusa-config-dir",
         metavar="DIR",
-        help="PrusaSlicer configuration directory (default: auto-detect, e.g. %%APPDATA%%\\PrusaSlicer)",
+        help="PrusaSlicer configuration directory (default: PRUSA_SLICER_CONFIG_DIR, else "
+             "auto-detect: %%APPDATA%%\\PrusaSlicer, ~/Library/Application Support/PrusaSlicer, "
+             "$XDG_CONFIG_HOME or ~/.config/PrusaSlicer, or the Flatpak's "
+             "~/.var/app/com.prusa3d.PrusaSlicer/config/PrusaSlicer)",
     )
     return p
 
