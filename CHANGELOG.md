@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Multi-line text settings (such as the `printer_notes` of a Prusa printer profile used
+  in Bambu Studio) were written across several lines of `Slic3r_PE.config`; PrusaSlicer
+  crashed loading the project. Line breaks are now escaped as PrusaSlicer does.
+
 ## v1.2.1 — 2026-11-11
 
 ### Fixed
