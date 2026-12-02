@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Linux PrusaSlicer configuration auto-detection now honours `$XDG_CONFIG_HOME` and
+  checks the Flathub Flatpak directory (`~/.var/app/com.prusa3d.PrusaSlicer/config`).
+- When several PrusaSlicer configuration directories exist, the most recently written
+  `PrusaSlicer.ini` is used (with a note naming the others).
+- CLI output and `--list-printers` report which PrusaSlicer configuration directory was read.
+- `tests/conftest.py` isolates the test suite from the machine's PrusaSlicer presets, and
+  end-to-end slicing tests support the Flathub Flatpak when present.
+
+### Fixed
+- Passing `--prusa-config-dir` or `PRUSA_SLICER_CONFIG_DIR` pointing at a folder without
+  `PrusaSlicer.ini` now fails clearly instead of silently falling back to another
+  installation or Bambu settings.
+
 ## v1.2.1 — 2026-11-11
 
 ### Fixed

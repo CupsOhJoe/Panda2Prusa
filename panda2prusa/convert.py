@@ -29,6 +29,7 @@ class ConversionResult:
     plates_available: list
     target_description: str = ""
     outputs: List[str] = field(default_factory=list)  # every file written (one per plate when split)
+    prusa_config: str = ""  # which PrusaSlicer configuration was read, if any
 
 
 def used_filaments(project: BambuProject) -> List[int]:
@@ -157,21 +158,27 @@ def resolve_target(
     process and filament settings into project presets instead.
     """
     spec = (printer or PRINTER_AUTO).strip()
-    inst = PrusaInstall.find(prusa_config_dir)
     target = TargetPresets(mode=MODE_BAMBU, keep_tool_colours=keep_tool_colours)
     want_presets = not bambu_settings and use_base_presets
 
     if spec.lower() in (PRINTER_BAMBU, "none", ""):
         target.description = "Bambu printer settings translated (no PrusaSlicer printer profile)"
         return target
+    found = PrusaInstall.locate(prusa_config_dir)
+    if found.missing_explicit:
+        raise ValueError(found.describe())
+    inst = PrusaInstall(found.config_dir) if found.config_dir else None
+    if inst is not None:
+        target.config_location = found.describe()
+        note = found.note()
+        if note:
+            target.notes.append(note)
 
     printer_cfg: Optional[PrusaConfig] = None
     printer_name = ""
     if spec.lower() == PRINTER_AUTO:
         if inst is None:
-            target.description = (
-                "PrusaSlicer configuration not found; Bambu printer settings translated instead"
-            )
+            target.description = found.describe() + "; Bambu printer settings translated instead"
             return target
         printer_name = inst.selected("printer") or ""
         printer_cfg = inst.preset("printer", printer_name) if printer_name else None
@@ -329,6 +336,9 @@ def convert_file(
                 if w not in stats.warnings:
                     stats.warnings.append(w)
     assert stats is not None
+    for note in target.notes if target else []:
+        if note not in stats.warnings:
+            stats.warnings.append(note)
     return ConversionResult(
         input_path=input_path,
         output_path=output_path,
@@ -336,6 +346,7 @@ def convert_file(
         producer=project.producer,
         plates_available=project.plate_ids,
         target_description=target.description if target else "settings not converted",
+        prusa_config=target.config_location if target else "",
         outputs=outputs,
     )
 
@@ -348,6 +359,11 @@ def _plate_path(output_path: str, plate) -> str:
 def describe(input_path: str) -> BambuProject:
     """Read a project for inspection (used by --info and interactive prompts)."""
     return read_bambu_3mf(input_path)
+
+
+def locate_prusaslicer(prusa_config_dir: Optional[str] = None):
+    """Which PrusaSlicer configuration would be read (see ``PrusaInstall.locate``)."""
+    return PrusaInstall.locate(prusa_config_dir)
 
 
 def installed_printers(prusa_config_dir: Optional[str] = None) -> List[str]:

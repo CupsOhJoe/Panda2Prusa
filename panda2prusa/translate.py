@@ -64,6 +64,8 @@ class TargetPresets:
     keep_tool_colours: bool = False  # leave the printer profile's extruder_colour alone
     settings_mode: str = SETTINGS_BAMBU  # SETTINGS_PRESETS needs MODE_REFERENCE and base presets
     description: str = ""
+    config_location: str = ""  # the PrusaSlicer configuration directory read, for messages
+    notes: List[str] = field(default_factory=list)  # warnings about how the target was chosen
 
     @property
     def keeps_presets(self) -> bool:

@@ -1,7 +1,7 @@
 """End-to-end: PrusaSlicer itself must load and slice what we write.
 
-Runs only when a PrusaSlicer console executable is available (PRUSA_SLICER_EXE, or
-one of the usual install locations) and sample files are present.
+Runs only when a PrusaSlicer console executable is available (PRUSA_SLICER_EXE, one
+of the usual install locations, or the Flathub package) and sample files are present.
 """
 
 import glob
@@ -33,8 +33,21 @@ _CANDIDATES = [
     shutil.which("prusa-slicer-console") or "",
 ]
 EXE = next((c for c in _CANDIDATES if c and os.path.isfile(c)), None)
+FLATPAK_APP = "com.prusa3d.PrusaSlicer"
 
-pytestmark = pytest.mark.skipif(EXE is None, reason="PrusaSlicer executable not found")
+
+def _flatpak_installed() -> bool:
+    if EXE or not shutil.which("flatpak"):
+        return False
+    return subprocess.run(["flatpak", "info", FLATPAK_APP], capture_output=True).returncode == 0
+
+
+FLATPAK = _flatpak_installed()
+
+pytestmark = [
+    pytest.mark.skipif(EXE is None and not FLATPAK, reason="PrusaSlicer executable not found"),
+    pytest.mark.real_prusaslicer,
+]
 
 
 @pytest.fixture(params=SAMPLES, ids=[os.path.basename(p) for p in SAMPLES])
@@ -51,8 +64,10 @@ def _slice(three_mf: str, tmp_path) -> str:
     ini = tmp_path / "ascii.ini"
     ini.write_text("binary_gcode = 0\n", encoding="utf-8")
     gcode = tmp_path / (os.path.basename(three_mf) + ".gcode")
+    # the Flatpak sandbox shares $HOME but not /tmp, where pytest keeps tmp_path
+    prusa = [EXE] if EXE else ["flatpak", "run", f"--filesystem={tmp_path}", "--command=prusa-slicer", FLATPAK_APP]
     proc = subprocess.run(
-        [EXE, "--export-gcode", "--load", str(ini), "--output", str(gcode), three_mf],
+        [*prusa, "--export-gcode", "--load", str(ini), "--output", str(gcode), three_mf],
         capture_output=True,
         text=True,
         timeout=600,

@@ -260,3 +260,165 @@ def test_from_file_reads_ini_and_3mf(tmp_path):
         z.writestr("3D/3dmodel.model", "<model/>")
     with pytest.raises(ValueError):
         PrusaConfig.from_file(str(tmp_path / "empty.3mf"))
+
+
+# -- finding the configuration directory --------------------------------------------
+# Paths are relative to $HOME; "xdg" and "appdata" stand for $XDG_CONFIG_HOME and
+# %APPDATA% outside it. Each installation is (path, PrusaSlicer.ini mtime); a None
+# mtime is a directory without one.
+_FLATPAK = ".var/app/com.prusa3d.PrusaSlicer/config/PrusaSlicer"
+_NATIVE = ".config/PrusaSlicer"
+
+
+@pytest.mark.parametrize(
+    "installs, env, arg, outcome, chosen",
+    [
+        pytest.param([(_FLATPAK, 1)], {}, None, "detected", _FLATPAK, id="flatpak"),
+        pytest.param([("xdg/PrusaSlicer", 1)], {"XDG_CONFIG_HOME": "xdg"}, None, "detected", "xdg/PrusaSlicer",
+                     id="xdg-config-home"),
+        pytest.param([(_NATIVE, 1)], {}, None, "detected", _NATIVE, id="native"),
+        pytest.param([("appdata/PrusaSlicer", 1)], {"APPDATA": "appdata"}, None, "detected", "appdata/PrusaSlicer",
+                     id="windows-appdata"),
+        pytest.param([("Library/Application Support/PrusaSlicer", 1)], {}, None, "detected",
+                     "Library/Application Support/PrusaSlicer", id="macos-application-support"),
+        pytest.param([(".config/PrusaSlicer-alpha", 1)], {}, None, "detected", ".config/PrusaSlicer-alpha",
+                     id="alpha"),
+        pytest.param([(_NATIVE, 1), (_FLATPAK, 2)], {}, None, "detected", _FLATPAK, id="newer-flatpak-wins"),
+        pytest.param([(_NATIVE, 2), (_FLATPAK, 1)], {}, None, "detected", _NATIVE, id="newer-native-wins"),
+        pytest.param([(_NATIVE, 1), (_FLATPAK, 1)], {}, None, "detected", _NATIVE, id="tie-keeps-order"),
+        pytest.param([("mine", 1), (_FLATPAK, 2)], {"PRUSA_SLICER_CONFIG_DIR": "mine"}, None, "env", "mine",
+                     id="env-beats-newer"),
+        pytest.param([("mine", 1), ("env", 2)], {"PRUSA_SLICER_CONFIG_DIR": "env"}, "mine", "argument", "mine",
+                     id="argument-beats-env"),
+        pytest.param([("empty", None), (_NATIVE, 1)], {"PRUSA_SLICER_CONFIG_DIR": "empty"}, None, "missing-env",
+                     None, id="env-without-ini-does-not-fall-back"),
+        pytest.param([("empty", None), (_NATIVE, 1)], {}, "empty", "missing-argument", None,
+                     id="argument-without-ini-does-not-fall-back"),
+        pytest.param([(_NATIVE, None)], {}, None, "not-found", None, id="dir-without-ini"),
+        pytest.param([(_NATIVE, 1), (_FLATPAK, "dir")], {}, None, "detected", _NATIVE,
+                     id="ini-that-is-a-directory-is-ignored"),
+        pytest.param([("odd", "dir")], {}, "odd", "missing-argument", None, id="argument-ini-is-a-directory"),
+        pytest.param([], {}, None, "not-found", None, id="nothing"),
+    ],
+)
+def test_locate_config_dir(tmp_path, monkeypatch, installs, env, arg, outcome, chosen):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+
+    def where(rel):
+        return str(tmp_path / rel) if rel.startswith(("xdg", "appdata")) else str(home / rel)
+
+    for rel, mtime in installs:
+        d = os.path.join(where(rel))
+        os.makedirs(d)
+        if mtime == "dir":
+            os.makedirs(os.path.join(d, "PrusaSlicer.ini"))
+            os.utime(os.path.join(d, "PrusaSlicer.ini"), (9e9, 9e9))  # newest of all
+        elif mtime is not None:
+            ini = os.path.join(d, "PrusaSlicer.ini")
+            with open(ini, "w", encoding="utf-8") as f:
+                f.write("version = 2.9.7\n[presets]\nprinter = P\n")
+            os.utime(ini, (1_000_000 * mtime, 1_000_000 * mtime))
+    for k, v in env.items():
+        monkeypatch.setenv(k, where(v))
+
+    found = PrusaInstall.locate(where(arg) if arg else None)
+    assert found.outcome == outcome
+    assert found.config_dir == (where(chosen) if chosen else None)
+    inst = PrusaInstall.find(where(arg) if arg else None)
+    assert (inst.config_dir if inst else None) == found.config_dir
+    if outcome == "not-found":
+        assert where(_FLATPAK) in found.searched and where(_NATIVE) in found.searched
+    others = [where(rel) for rel, m in installs if m not in (None, "dir") and where(rel) != found.config_dir]
+    if outcome == "detected" and others:
+        assert list(found.others) == others
+        assert "--prusa-config-dir" in found.note()
+    else:
+        assert found.note() is None
+
+
+def test_symlinked_config_home_is_one_installation(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".config" / "PrusaSlicer").mkdir(parents=True)
+    (home / ".config" / "PrusaSlicer" / "PrusaSlicer.ini").write_text("version = 2.9.7\n", encoding="utf-8")
+    try:
+        os.symlink(home / ".config", tmp_path / "xdg")
+    except OSError:
+        pytest.skip("symlinks require privilege on this platform")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    found = PrusaInstall.locate()
+    assert found.outcome == "detected"
+    assert found.others == () and found.note() is None
+
+
+def test_explicit_dir_without_configuration_is_an_error(fake_install, tmp_path, monkeypatch):
+    """Naming a wrong directory must not quietly convert against another installation."""
+    import shutil
+
+    from panda2prusa.convert import resolve_target
+
+    home = tmp_path / "home"
+    shutil.move(fake_install.config_dir, str(home / ".config" / "PrusaSlicer"))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    assert PrusaInstall.find() is not None  # auto-detection alone would succeed
+    wrong = tmp_path / "wrong"
+    wrong.mkdir()
+    with pytest.raises(ValueError, match="PrusaSlicer.ini"):
+        resolve_target("auto", None, {1: 1}, prusa_config_dir=str(wrong))
+    monkeypatch.setenv("PRUSA_SLICER_CONFIG_DIR", str(wrong))
+    with pytest.raises(ValueError, match="PRUSA_SLICER_CONFIG_DIR"):
+        resolve_target("auto", None, {1: 1})
+    assert resolve_target("bambu", None, {1: 1}).printer is None  # not needed: no error
+
+
+def test_bambu_printer_needs_no_prusaslicer_configuration(monkeypatch):
+    """``--printer bambu`` must work even when an installed configuration cannot be read."""
+    from panda2prusa.convert import resolve_target
+
+    def unreadable(*_args, **_kwargs):
+        raise PermissionError("PrusaSlicer.ini")
+
+    monkeypatch.setattr(PrusaInstall, "locate", unreadable)
+    monkeypatch.setattr(PrusaInstall, "__init__", unreadable)
+    assert resolve_target("bambu", None, {1: 1}).printer is None
+
+
+def test_files_without_identity_are_not_taken_for_one(tmp_path, monkeypatch):
+    """Some filesystems report st_ino 0 for every file: two installs stay two."""
+    import panda2prusa.prusa_config as pc
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    for rel, mtime in ((_NATIVE, 1), (_FLATPAK, 2)):
+        os.makedirs(home / rel)
+        ini = home / rel / "PrusaSlicer.ini"
+        ini.write_text("version = 2.9.7\n", encoding="utf-8")
+        os.utime(ini, (1_000_000 * mtime, 1_000_000 * mtime))
+    real_stat = os.stat
+
+    def no_inode(path, *args, **kwargs):
+        st = list(real_stat(path, *args, **kwargs))
+        st[1] = 0
+        return os.stat_result(st)
+
+    monkeypatch.setattr(pc.os, "stat", no_inode)
+    assert PrusaInstall.locate().config_dir == str(home / _FLATPAK)
+
+
+def test_cli_list_printers_reports_location_and_errors(fake_install, tmp_path, capsys):
+    from panda2prusa import cli
+
+    assert cli.main(["--list-printers", "--prusa-config-dir", fake_install.config_dir]) == 0
+    out = capsys.readouterr().out
+    assert PrusaInstall.locate(fake_install.config_dir).describe() in out
+
+    missing = tmp_path / "missing"
+    missing.mkdir()
+    assert cli.main(["--list-printers", "--prusa-config-dir", str(missing)]) == 1
+    err = capsys.readouterr().err
+    assert "PrusaSlicer.ini" in err
