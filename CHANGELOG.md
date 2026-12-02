@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- GUI: keep the default output path in step when loading another file (unless
+  customized), honour typed input paths, revert the printer selector when Browse or the
+  Bambu warning is declined, prevent concurrent conversions or duplicate filament mapping
+  dialogs, finish an active write cleanly if the window is closed mid-job, reject invalid
+  plate numbers, and match `.3mf`/`.ini` case-insensitively on Linux/X11 file dialogs.
+- Extruder mappings are now bounded to `1..99` in both `convert_file` and the GUI.
+- Tests: skip `tests/test_gui.py` cleanly when Python lacks `tkinter` / `libtk`.
+
 ## v1.2.1 — 2026-11-11
 
 ### Fixed
