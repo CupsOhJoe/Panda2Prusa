@@ -123,3 +123,19 @@ def test_plate_selection_subsets(sample, tmp_path):
     r_one = convert_file(sample, str(out_one), plates=[first])
     assert r_one.stats.build_items_written < r_all.stats.build_items_written
     assert r_one.stats.build_items_written > 0
+
+
+@pytest.mark.parametrize("bad_extruder", [0, -1, 100])
+@pytest.mark.parametrize("settings", [True, False])
+def test_convert_rejects_out_of_range_extruder(tmp_path, bad_extruder, settings):
+    from test_plates import make_project
+
+    inp = make_project(tmp_path / "in.3mf", [(1, 1, 1, 100.0, 100.0)])
+    with pytest.raises(ValueError, match="1 to 99"):
+        convert_file(
+            inp,
+            str(tmp_path / "out.3mf"),
+            extruder_map={1: bad_extruder},
+            settings=settings,
+            printer="bambu",
+        )

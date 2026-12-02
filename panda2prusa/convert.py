@@ -67,6 +67,9 @@ def suggest_extruder_map(used: List[int]) -> dict:
     return {old: i for i, old in enumerate(sorted(used), start=1)}
 
 
+MAX_EXTRUDER = 99  # a sanity bound: settings vectors and the purge matrix grow with it
+
+
 def filament_label(project: BambuProject, slot: int) -> str:
     """Human-readable description of a filament slot, e.g. '3 (PLA #8E2929)'."""
     bits = []
@@ -282,11 +285,18 @@ def convert_file(
     """
     project = read_bambu_3mf(input_path)
 
+    if extruder_map is not None:
+        bad = {k: v for k, v in extruder_map.items() if not 1 <= int(v) <= MAX_EXTRUDER}
+        if bad:
+            raise ValueError(f"extruder numbers must be 1 to {MAX_EXTRUDER}: {bad}")
+
     target: Optional[TargetPresets] = None
     if settings:
         used = used_filaments(project)
         if extruder_map is not None:
             final_map = {s: int(extruder_map.get(s, s)) for s in used}
+            if any(not 1 <= e <= MAX_EXTRUDER for e in final_map.values()):
+                raise ValueError(f"extruder numbers must be 1 to {MAX_EXTRUDER}: {final_map}")
         elif compact_extruders:
             final_map = suggest_extruder_map(used)
         else:

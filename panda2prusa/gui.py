@@ -8,11 +8,13 @@ settings should target, asks how to map the filaments, and reports what was writ
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import traceback
 from tkinter import (
     Tk,
     Toplevel,
+    TclError,
     StringVar,
     BooleanVar,
     Label,
@@ -30,6 +32,7 @@ from tkinter import (
 from tkinter import Radiobutton, ttk
 
 from .convert import (
+    MAX_EXTRUDER,
     PLATES_BEDS,
     PLATES_SPLIT,
     PRINTER_AUTO,
@@ -46,6 +49,14 @@ from .convert import (
 _AUTO_LABEL = "Auto: printer currently selected in PrusaSlicer"
 _BAMBU_LABEL = "Bambu Lab printer as-is (only if PrusaSlicer is not installed)"
 _BROWSE_LABEL = "Browse for an exported .ini / PrusaSlicer .3mf…"
+# Tk's own file dialog (Linux and other X11 systems) globs case-sensitively; give it
+# character classes. Windows and macOS use native dialogs that ignore case already.
+if sys.platform.startswith(("win", "darwin")):
+    _3MF, _INI = "*.3mf", "*.ini"
+else:
+    _3MF, _INI = "*.[3][mM][fF]", "*.[iI][nN][iI]"
+_3MF_TYPES = [("3mf files", _3MF)]
+_PROFILE_TYPES = [("PrusaSlicer config / project", f"{_INI} {_3MF}"), ("All files", "*")]
 
 
 def _center_on_screen(win, min_w: int = 0, min_h: int = 0) -> None:
@@ -70,7 +81,11 @@ class App:
         self.beds_var = BooleanVar(value=False)
         self.settings_var = StringVar(value="presets")  # presets | bambu | none
         self.printer_var = StringVar()
-        self.printer_file: str | None = None
+        self.running = False
+        self.closing = False
+        self.mapping: Toplevel | None = None
+        self.loaded_input = ""
+        master.protocol("WM_DELETE_WINDOW", self._close)
 
         row = 0
         Label(master, text="Input Bambu / Orca .3mf:").grid(row=row, column=0, sticky="w", padx=8, pady=(10, 2))
@@ -114,7 +129,8 @@ class App:
         self.printer_box.bind("<<ComboboxSelected>>", self._printer_selected)
         self._fill_printers()
         row += 1
-        Button(master, text="Convert", command=self.convert, height=2).grid(
+        self.convert_button = Button(master, text="Convert", command=self.convert, height=2)
+        self.convert_button.grid(
             row=row, column=0, columnspan=2, padx=8, pady=8, sticky="we"
         )
         row += 1
@@ -146,6 +162,7 @@ class App:
         values.append(_BROWSE_LABEL)
         self.printer_box["values"] = values
         self.printer_var.set(values[0])
+        self._printer_choice = values[0]
 
     def _toggle_settings(self) -> None:
         self.printer_box.config(state="readonly" if self.settings_var.get() != "none" else "disabled")
@@ -164,24 +181,28 @@ class App:
                 "Use the Bambu printer profile anyway?",
                 icon="warning",
             )
-            if not keep:
-                self.printer_var.set(self.printer_box["values"][0])
+            if keep:
+                self._printer_choice = _BAMBU_LABEL
+            else:
+                self.printer_var.set(self._printer_choice)
             return
         if self.printer_var.get() == _BROWSE_LABEL:
             path = filedialog.askopenfilename(
                 title="PrusaSlicer printer profile",
-                filetypes=[("PrusaSlicer config / project", "*.ini *.3mf"), ("All files", "*.*")],
+                filetypes=_PROFILE_TYPES,
             )
             if path:
-                self.printer_file = path
                 values = list(self.printer_box["values"])
                 label = f"File: {path}"
                 if label not in values:
                     values.insert(len(values) - 1, label)
                     self.printer_box["values"] = values
                 self.printer_var.set(label)
+                self._printer_choice = label
             else:
-                self.printer_var.set(self.printer_box["values"][0])
+                self.printer_var.set(self._printer_choice)
+            return
+        self._printer_choice = self.printer_var.get()
 
     def _printer_spec(self) -> str:
         choice = self.printer_var.get()
@@ -194,13 +215,17 @@ class App:
         return choice
 
     def pick_input(self) -> None:
-        path = filedialog.askopenfilename(filetypes=[("3mf files", "*.3mf")])
-        if not path:
-            return
+        path = filedialog.askopenfilename(filetypes=_3MF_TYPES)
+        if path:
+            self.load_input(path)
+
+    def load_input(self, path: str) -> None:
+        default_old = os.path.splitext(self.loaded_input)[0] + "_prusa.3mf" if self.loaded_input else ""
+        default_new = os.path.splitext(path)[0] + "_prusa.3mf"
+        if not self.output_var.get() or (default_old and self.output_var.get() == default_old):
+            self.output_var.set(default_new)
         self.input_var.set(path)
-        base, _ = os.path.splitext(path)
-        if not self.output_var.get():
-            self.output_var.set(base + "_prusa.3mf")
+        self.loaded_input = path
         try:
             project = describe(path)
             plates = project.plate_ids or ["(single)"]
@@ -222,11 +247,19 @@ class App:
             self._log(f"  could not inspect: {exc}")
 
     def pick_output(self) -> None:
-        path = filedialog.asksaveasfilename(defaultextension=".3mf", filetypes=[("3mf files", "*.3mf")])
+        path = filedialog.asksaveasfilename(defaultextension=".3mf", filetypes=_3MF_TYPES)
         if path:
             self.output_var.set(path)
 
     def convert(self) -> None:
+        if self.mapping is not None:
+            self.mapping.lift()
+            self.mapping.focus_set()
+            return
+        if self.running:
+            return
+        if self.input_var.get() and self.input_var.get() != self.loaded_input:
+            self.load_input(self.input_var.get())
         inp, outp = self.input_var.get(), self.output_var.get()
         if not inp or not outp:
             messagebox.showwarning("Missing paths", "Choose both an input and an output file.")
@@ -236,6 +269,8 @@ class App:
         if pv and pv != "all":
             try:
                 plates = [int(p) for p in pv.replace(",", " ").split()]
+                if not plates or any(p < 1 for p in plates):
+                    raise ValueError
             except ValueError:
                 messagebox.showwarning("Bad plate", "Plates must be 'all' or numbers like 1 or 1,2.")
                 return
@@ -253,6 +288,8 @@ class App:
     def _ask_mapping(self, project, used, inp, outp, plates) -> None:
         """This file has N colors — ask how to map them to Prusa extruders."""
         dlg = Toplevel(self.master)
+        self.mapping = dlg
+        dlg.bind("<Destroy>", lambda e: setattr(self, "mapping", None) if e.widget is dlg else None)
         dlg.title("Filament mapping")
         dlg.transient(self.master)
         dlg.grab_set()
@@ -294,8 +331,14 @@ class App:
         def ok() -> None:
             try:
                 mapping = {f: int(e.get()) for f, e in entries.items()}
+                if any(not 1 <= v <= MAX_EXTRUDER for v in mapping.values()):
+                    raise ValueError
             except ValueError:
-                messagebox.showwarning("Bad mapping", "Extruder numbers must be integers.", parent=dlg)
+                messagebox.showwarning(
+                    "Bad mapping",
+                    f"Extruder numbers must be whole numbers from 1 to {MAX_EXTRUDER}.",
+                    parent=dlg,
+                )
                 return
             start_with(mapping)
 
@@ -304,20 +347,28 @@ class App:
         Button(btns, text="Convert", command=ok, width=12).pack(side="left")
         Button(btns, text="Keep original numbers", command=lambda: start_with({})).pack(side="left", padx=6)
         Button(btns, text="Cancel", command=dlg.destroy).pack(side="right")
+        dlg.bind("<Return>", lambda _e: ok())
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
         _center_on_screen(dlg)
 
     def _start(self, inp, outp, plates, extruder_map) -> None:
+        if self.running:
+            return
+        self._set_busy(True)
         self._log(f"Converting → {os.path.basename(outp)} …")
         settings_mode = self.settings_var.get()
         settings = settings_mode != "none"
         bambu_settings = settings_mode == "bambu"
         printer = self._printer_spec()
         layout = PLATES_BEDS if self.beds_var.get() else PLATES_SPLIT
-        threading.Thread(
-            target=self._run,
-            args=(inp, outp, plates, extruder_map, settings, bambu_settings, printer, layout),
-            daemon=True,
-        ).start()
+        try:
+            threading.Thread(
+                target=self._run,
+                args=(inp, outp, plates, extruder_map, settings, bambu_settings, printer, layout),
+                daemon=True,
+            ).start()
+        except Exception:
+            self._finished("ERROR:\n" + traceback.format_exc())
 
     def _run(self, inp, outp, plates, extruder_map, settings, bambu_settings, printer, layout) -> None:
         try:
@@ -354,10 +405,38 @@ class App:
                 lines.append(f"  Settings not converted ({result.target_description})")
             for w in s.warnings:
                 lines.append(f"  note: {w}")
-            self.master.after(0, lambda: self._log("\n".join(lines)))
+            message = "\n".join(lines)
         except Exception:
-            err = traceback.format_exc()
-            self.master.after(0, lambda: self._log("ERROR:\n" + err))
+            message = "ERROR:\n" + traceback.format_exc()
+        try:
+            self.master.after(0, lambda: self._done(message))
+        except TclError:
+            pass
+
+    def _done(self, message: str) -> None:
+        if self.closing:
+            self.running = False
+            self.master.destroy()
+            return
+        self._finished(message)
+
+    def _finished(self, message: str) -> None:
+        self._log(message)
+        self._set_busy(False)
+
+    def _close(self) -> None:
+        if self.running:
+            self.closing = True
+            self.master.withdraw()
+        else:
+            self.master.destroy()
+
+    def _set_busy(self, busy: bool) -> None:
+        self.running = busy
+        self.convert_button.config(
+            state=DISABLED if busy else NORMAL,
+            text="Converting…" if busy else "Convert",
+        )
 
 
 def main() -> None:
