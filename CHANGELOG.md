@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- A conversion that failed half way (or was cut off) left a truncated `.3mf` in place of
+  the previous output. The file is now replaced only once it is complete.
+
 ## v1.2.1 — 2026-11-11
 
 ### Fixed

@@ -185,3 +185,40 @@ def test_single_plate_project_keeps_its_name_and_positions(tmp_path):
     r = convert_file(src, str(out), printer="bambu")
     assert r.outputs == [str(out)]
     assert _items(out) == [("1", pytest.approx(30.0), pytest.approx(40.0))]
+
+
+def test_a_failed_write_leaves_an_existing_output_untouched(tmp_path, monkeypatch):
+    """The output is replaced only once it is complete: a conversion that fails or is cut
+    off half way (the GUI closed, the disk full) keeps the previous file."""
+    from panda2prusa import writer
+
+    src = make_project(tmp_path / "p.3mf", [(1, 1, 1, 30.0, 40.0)])
+    out = tmp_path / "out.3mf"
+    out.write_bytes(b"previous result")
+
+    def fail(_project):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(writer, "_pick_thumbnail", fail)  # called while the archive is assembled
+    with pytest.raises(OSError):
+        convert_file(src, str(out), printer="bambu")
+    assert out.read_bytes() == b"previous result"
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith("out")] == ["out.3mf"]
+
+
+def test_a_failed_replace_keeps_the_output_and_cleans_up(tmp_path, monkeypatch):
+    """The last step fails (on Windows, PrusaSlicer may hold the output open)."""
+    from panda2prusa import writer
+
+    src = make_project(tmp_path / "p.3mf", [(1, 1, 1, 30.0, 40.0)])
+    out = tmp_path / "out.3mf"
+    out.write_bytes(b"previous result")
+
+    def refuse(_src, _dst):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(writer.os, "replace", refuse)
+    with pytest.raises(PermissionError):
+        convert_file(src, str(out), printer="bambu")
+    assert out.read_bytes() == b"previous result"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["out.3mf", "p.3mf"]
