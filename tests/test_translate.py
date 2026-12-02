@@ -482,3 +482,38 @@ def test_keep_presets_mode_needs_presets():
     tr = translate_project(_bambu(), {1: 1, 3: 2}, t, [1, 3])
     assert tr.config.get("print_settings_id") == "0.20mm Standard @BBL P1S"
     assert tr.config.get("layer_height") == "0.2"
+
+
+_BAMBU_FILAMENT_START = (
+    "; filament start gcode\n{if (bed_temperature[current_extruder] >80)||"
+    "(bed_temperature_initial_layer[current_extruder] >80)}M106 P3 S255\n{endif}\n"
+)
+
+
+@pytest.mark.parametrize("mode", [MODE_REFERENCE, MODE_BAMBU])
+def test_bambu_filament_gcode_is_not_carried_over(mode):
+    """Bambu filament start/end G-code drives Bambu hardware (M106 P3 is the exhaust fan)
+    with Bambu-only placeholders that PrusaSlicer rejects when slicing."""
+    bambu = _bambu(
+        filament_start_gcode=[_BAMBU_FILAMENT_START] * 3,
+        filament_end_gcode=["; filament end gcode \nM106 P3 S0\n"] * 3,
+    )
+    if mode == MODE_REFERENCE:
+        target = _reference_target()
+        target.filament_bases[0] = _filament_base(
+            "Prusament PLA @XLIS", "PLA", "215", {"start_filament_gcode": "M900 K0.03"}
+        )
+    else:
+        target = TargetPresets(mode=MODE_BAMBU)
+    tr = translate_project(bambu, {1: 1, 3: 2}, target, [1, 3])
+    for key in ("start_filament_gcode", "end_filament_gcode"):
+        assert not any("M106 P3" in v for v in tr.config.vector(key) or []), key
+    if mode == MODE_REFERENCE:
+        assert tr.config.vector("start_filament_gcode")[0] == "M900 K0.03"  # the Prusa preset's own
+    assert any("filament start/end G-code" in w for w in tr.warnings)
+
+
+def test_comment_only_bambu_filament_gcode_needs_no_warning():
+    bambu = _bambu(filament_start_gcode=["; Filament gcode\n"] * 3, filament_end_gcode=[""] * 3)
+    tr = translate_project(bambu, {1: 1, 3: 2}, TargetPresets(mode=MODE_BAMBU), [1, 3])
+    assert not any("filament start/end G-code" in w for w in tr.warnings)
