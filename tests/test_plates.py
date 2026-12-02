@@ -25,8 +25,9 @@ def _cube(size=10.0):
     return f"<mesh><vertices>{verts}</vertices><triangles>{faces}</triangles></mesh>"
 
 
-def make_project(path, plates_of_objects):
-    """plates_of_objects: list of (object_id, plate_no, extruder, local_x, local_y)."""
+def make_project(path, plates_of_objects, **overrides):
+    """plates_of_objects: list of (object_id, plate_no, extruder, local_x, local_y);
+    ``overrides`` replace project_settings.config keys."""
     n_plates = max(p for _, p, _, _, _ in plates_of_objects)
     objects = "".join(
         f'<object id="{oid}" type="model">{_cube()}</object>' for oid, _, _, _, _ in plates_of_objects
@@ -69,6 +70,7 @@ def make_project(path, plates_of_objects):
         "wipe_tower_x": ["200", "200"],
         "wipe_tower_y": ["200", "200"],
     }
+    project.update(overrides)
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("[Content_Types].xml", '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>')
         z.writestr("_rels/.rels", '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>')
@@ -185,3 +187,20 @@ def test_single_plate_project_keeps_its_name_and_positions(tmp_path):
     r = convert_file(src, str(out), printer="bambu")
     assert r.outputs == [str(out)]
     assert _items(out) == [("1", pytest.approx(30.0), pytest.approx(40.0))]
+
+
+def test_multi_line_bambu_text_stays_one_config_line(tmp_path):
+    """A Bambu project made with a Prusa printer profile carries multi-line printer_notes.
+    Written raw, the extra lines corrupt Slic3r_PE.config and PrusaSlicer 2.9.7 crashes
+    loading the project."""
+    from panda2prusa.prusa_config import PrusaConfig
+
+    notes = "Don't remove the following keywords!\nPRINTER_MODEL_MK4S\nHF_NOZZLE"
+    src = make_project(tmp_path / "p.3mf", [(1, 1, 1, 30.0, 40.0)], printer_notes=notes)
+    out = tmp_path / "out.3mf"
+    convert_file(src, str(out), printer="bambu", bambu_settings=True)
+    with zipfile.ZipFile(out) as z:
+        text = z.read("Metadata/Slic3r_PE.config").decode("utf-8")
+    assert all(line.startswith(";") for line in text.splitlines() if line)
+    cfg = PrusaConfig.from_slic3r_pe_text(text)
+    assert cfg.get("printer_notes") == notes.replace("\n", "\\n")
