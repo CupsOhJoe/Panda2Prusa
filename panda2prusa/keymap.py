@@ -369,8 +369,8 @@ FILAMENT_RULES = [
     Rule("fan_below_layer_time", "fan_cooling_layer_time"),
     Rule("slowdown_below_layer_time", "slow_down_layer_time"),
     Rule("min_print_speed", "slow_down_min_speed"),
-    Rule("start_filament_gcode", "filament_start_gcode"),
-    Rule("end_filament_gcode", "filament_end_gcode"),
+    # filament_start_gcode / filament_end_gcode are not carried over: Bambu's drive Bambu
+    # hardware (M106 P3 is its exhaust fan) through Bambu-only placeholders (translate.py notes it).
     Rule("filament_shrinkage_compensation_xy", "filament_shrink", shrink_to_compensation),
     # Per-filament overrides of the printer's retraction (nil = no override, both sides)
     Rule("filament_retract_length", "filament_retraction_length"),

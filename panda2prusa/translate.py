@@ -467,6 +467,11 @@ def _base_filament_value(key: str, base: Optional[PrusaConfig], cfg: PrusaConfig
     return "nil" if is_nullable(key) else None
 
 
+def _has_gcode(text: str) -> bool:
+    """True when custom G-code holds more than comments and blank lines."""
+    return any(line.split(";", 1)[0].strip() for line in (text or "").replace("\\n", "\n").splitlines())
+
+
 def _apply_filament_rules(
     bambu: BambuConfig,
     cfg: PrusaConfig,
@@ -533,6 +538,18 @@ def _apply_filament_rules(
         fid = source("filament_settings_id")
         ids.append(fid[slot - 1] if fid and slot - 1 < len(fid) else base_id or f"Bambu filament {slot}")
         colours.append(vectors["filament_colour"][e - 1])
+
+    bambu_gcode = [
+        key for key in ("filament_start_gcode", "filament_end_gcode")
+        if any(_has_gcode((source(key) or [])[slot - 1]) for slot in slot_of_extruder.values()
+               if slot and slot - 1 < len(source(key) or []))
+    ]
+    if bambu_gcode:
+        kept = "the PrusaSlicer filament presets' own" if target.mode == MODE_REFERENCE else "none"
+        warnings.append(
+            "Bambu filament start/end G-code not carried over (" + ", ".join(bambu_gcode)
+            + "): it is written for Bambu printers; " + kept + " used instead"
+        )
 
     if capped:
         warnings.append(

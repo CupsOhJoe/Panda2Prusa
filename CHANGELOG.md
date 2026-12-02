@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- `--bambu-settings` copied the Bambu filament start/end G-code (Bambu's exhaust fan
+  `M106 P3`, Bambu-only placeholders), and PrusaSlicer refused to export G-code. It is no
+  longer carried over; the PrusaSlicer filament presets' own G-code applies, with a note.
+
 ## v1.2.1 — 2026-11-11
 
 ### Fixed
